@@ -16,6 +16,7 @@ import os
 import re
 from pathlib import Path
 
+import pandas as pd
 from omegaconf import OmegaConf
 
 from vernier.inference.searchlight_forecast import (
@@ -88,6 +89,79 @@ def fetched_hrrr(checkpoints, products, cache: Path) -> str:
     return str(hrrr_fetch.build_store(files, cache, cache / "hrrr_forecast.zarr", variables))
 
 
+def _latest_candidates(now=None, lookback: int = 8) -> list[pd.Timestamp]:
+    stamp = pd.Timestamp.utcnow().floor("h") if now is None else pd.Timestamp(now).floor("h")
+    if stamp.tz is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    return [stamp - pd.Timedelta(hours=back) for back in range(int(lookback) + 1)]
+
+
+def _cycle_leads(init, leads, valid):
+    """Leads requested for one initialisation, or None when this init cannot serve the request."""
+    try:
+        products = requested_products([str(pd.Timestamp(init))], leads, list(valid or []))
+    except ValueError:
+        return None
+    return sorted({int(lead) for _, lead in products})
+
+
+def resolve_latest_init(args) -> pd.Timestamp:
+    """Resolve ``--latest`` to a concrete initialisation, optionally waiting for products to appear."""
+    from vernier.inference import hrrr_fetch
+
+    if args.hrrr:
+        raise ValueError("--latest cannot be used with --hrrr (latest resolves archive products)")
+    candidates = _latest_candidates(lookback=args.lookback)
+    if not candidates:
+        raise ValueError("No candidate initialisations to scan")
+    # --wait means: take the newest cycle that could satisfy the request, then poll for publication.
+    if args.wait is not None:
+        for init in candidates:
+            leads = _cycle_leads(init, args.leads, args.valid)
+            if leads and max(leads) <= hrrr_fetch.cycle_length(init):
+                print(f"[hrrr] waiting for latest cycle {init:%Y-%m-%d %H} UTC leads {leads}", flush=True)
+                hrrr_fetch.wait_for_products(init, leads, timeout=args.wait, interval=args.poll_interval)
+                return init
+        raise FileNotFoundError(f"No cycle in the last {int(args.lookback)} h can satisfy this request")
+    if args.leads:
+        leads = _cycle_leads(candidates[0], args.leads, [])
+        if not leads:
+            raise ValueError("Invalid --leads request")
+        return hrrr_fetch.latest_cycle(leads, lookback=args.lookback)
+    for init in candidates:
+        leads = _cycle_leads(init, None, args.valid)
+        if leads and max(leads) <= hrrr_fetch.cycle_length(init):
+            if all(hrrr_fetch.idx_available(init, lead) for lead in leads):
+                return init
+    raise FileNotFoundError(f"No available cycle in the last {int(args.lookback)} h satisfies the requested valid times")
+
+
+def resolve_region(args):
+    has_region = args.region is not None
+    has_lat = args.lat is not None
+    has_lon = args.lon is not None
+    has_size = args.size_km is not None
+    if has_region and (has_lat or has_lon or has_size):
+        raise ValueError("Use either --region or --lat/--lon/--size-km, not both")
+    if not has_region and not (has_lat and has_lon and has_size):
+        raise ValueError("Give --region, or all of --lat, --lon and --size-km")
+    if has_region:
+        return args.region
+    if float(args.size_km) <= 0:
+        raise ValueError("--size-km must be positive")
+    return {"lat": float(args.lat), "lon": float(args.lon), "size_km": float(args.size_km)}
+
+
+def expand_out(out: Path, inits: list[str]) -> Path:
+    text = str(out)
+    if "{init}" not in text:
+        return out
+    wanted = sorted({pd.Timestamp(t) for t in inits})
+    if len(wanted) != 1:
+        raise ValueError("--out contains {init} but this request has multiple initialisations")
+    return Path(text.replace("{init}", wanted[0].strftime("%Y%m%dT%HZ")))
+
+
 def parser() -> argparse.ArgumentParser:
     d = default_options()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -98,11 +172,25 @@ def parser() -> argparse.ArgumentParser:
         help="a checkpoint folder (its final.pt) or a .pt file; several form one ensemble, the members split in "
         "proportion to the weights (default 1 each)",
     )
-    p.add_argument("--region", type=Path, required=True, help="GeoJSON polygon in EPSG:4326 (longitude, latitude)")
-    p.add_argument("--init", action="append", required=True, help="HRRR initialisation (UTC); repeat for more")
+    p.add_argument("--region", type=Path, help="GeoJSON polygon in EPSG:4326 (longitude, latitude)")
+    p.add_argument("--lat", type=float, help="center latitude of a square domain (EPSG:4326)")
+    p.add_argument("--lon", type=float, help="center longitude of a square domain (EPSG:4326)")
+    p.add_argument("--size-km", type=float, help="square domain side length in kilometres (on the HRRR grid)")
+    p.add_argument("--init", action="append", help="HRRR initialisation (UTC); repeat for more")
+    p.add_argument("--latest", action="store_true", help="resolve the latest cycle available on the public archive")
     p.add_argument("--valid", action="append", help="valid time to forecast (UTC); repeat for more")
     p.add_argument("--leads", help="or the lead hours: 6,12,18 or an inclusive range 1:24[:step]")
     p.add_argument("--out", type=Path, required=True, help="output folder (a finished one is never overwritten)")
+    p.add_argument(
+        "--wait",
+        nargs="?",
+        const=3600.0,
+        type=float,
+        help="with --latest: wait this many seconds for requested leads to be published (default when set: 3600)",
+    )
+    p.add_argument("--poll-interval", type=float, default=60.0, help="seconds between archive checks while waiting")
+    p.add_argument("--lookback", type=int, default=8, help="hours to scan backwards when resolving --latest")
+    p.add_argument("--skip-existing", action="store_true", help="exit 0 when <out>/fields.zarr already exists")
     p.add_argument("--data", help="the data release, for terrain and embedding (default: $VERNIER_RELEASE)")
     p.add_argument("--terrain", help="terrain store (Zarr, 100 m) instead of the data release's")
     p.add_argument("--embedding", help="OlmoEarth embedding store (Zarr, 100 m) instead of the data release's")
@@ -141,11 +229,23 @@ def main(argv=None) -> None:
     args = parser().parse_args(argv)
     import torch
 
+    if args.latest and args.init:
+        raise ValueError("Give either --init or --latest, not both")
+    if not args.latest and not args.init:
+        raise ValueError("Give --init (repeatable), or --latest")
+    if args.wait is not None and not args.latest:
+        raise ValueError("--wait requires --latest")
+    region = resolve_region(args)
+    inits = list(args.init or [])
+    if args.latest:
+        resolved = resolve_latest_init(args)
+        print(f"[hrrr] latest cycle {resolved:%Y-%m-%d %H} UTC", flush=True)
+        inits = [str(resolved)]
     checkpoints = [parse_checkpoint(entry) for entry in args.checkpoint]
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     opt = OmegaConf.create(
         {
-            "inits": list(args.init),
+            "inits": inits,
             "leads": args.leads,
             "valid": list(args.valid or []),
             "members": args.members,
@@ -167,24 +267,28 @@ def main(argv=None) -> None:
             "plot_members": args.plot_members,
         }
     )
+    out = expand_out(args.out, opt.inits)
     products = requested_products(opt.inits, opt.leads, opt.valid)
-    if (args.out / "fields.zarr").exists():
-        raise FileExistsError(f"Output already exists: {args.out}")
+    if (out / "fields.zarr").exists() and args.skip_existing:
+        print(f"[skip] output already exists: {out}", flush=True)
+        return
+    if (out / "fields.zarr").exists():
+        raise FileExistsError(f"Output already exists: {out}")
     paths = static_paths(args)
-    paths["hrrr"] = args.hrrr or fetched_hrrr(checkpoints, products, args.hrrr_cache or args.out / "hrrr_cache")
+    paths["hrrr"] = args.hrrr or fetched_hrrr(checkpoints, products, args.hrrr_cache or out / "hrrr_cache")
     run = None
     if args.wandb_project:
         import wandb
 
         config = {**OmegaConf.to_container(opt), "checkpoints": [str(p) for p, _ in checkpoints]}
-        run = wandb.init(project=args.wandb_project, name=args.out.name, job_type="searchlight", config=config)
+        run = wandb.init(project=args.wandb_project, name=out.name, job_type="searchlight", config=config)
     ok = False
     try:
         run_forecast(
             checkpoints,
             paths,
-            args.region,
-            args.out,
+            region,
+            out,
             opt,
             device,
             tracker=None if run is None else (lambda label, timing: run.log({"product": label, **timing})),

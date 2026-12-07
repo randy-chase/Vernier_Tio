@@ -18,7 +18,7 @@ from shapely.ops import transform
 from tests.test_domain_inference import CRS, INITS, latents, make_checkpoint
 from vernier.fgn_mode import evaluation_dropout_context
 from vernier.inference.data import TileReader, _replicate_pad, _window_clamped
-from vernier.inference.geometry import Domain, Mosaic
+from vernier.inference.geometry import Domain, Mosaic, region_box
 from vernier.inference.model import Predictor
 from vernier.inference.searchlight import (
     ChunkedConvDecoder,
@@ -68,6 +68,14 @@ def _region(tmp_path, box, name="region.geojson"):
 def _paths(cfg):
     children = cfg.dataset.datasets
     return {"hrrr": children.hrrr.path, "terrain": children.terrain.path, "aef": children.aef.path}
+
+
+def test_region_box_matches_projected_square():
+    lon, lat = Transformer.from_crs(CRS, "EPSG:4326", always_xy=True).transform(2600.0, 2600.0)
+    box = region_box(lat, lon, 1.6, CRS)
+    np.testing.assert_allclose(np.asarray(box.bounds), np.asarray(TILE, dtype=np.float64), atol=1e-3)
+    with pytest.raises(ValueError, match="positive"):
+        region_box(lat, lon, 0.0, CRS)
 
 
 def test_georef_bicubic_matches_interpolate_on_coextensive_crops():

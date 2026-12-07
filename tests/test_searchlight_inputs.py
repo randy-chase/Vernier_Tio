@@ -4,6 +4,7 @@ Nothing here uses the network: the archive and the GRIB decoder are replaced by 
 
 import json
 import shutil
+import re
 
 import numpy as np
 import pandas as pd
@@ -75,12 +76,25 @@ def test_byte_ranges_come_from_the_index_and_hold_only_the_wanted_messages():
 class FakeArchive:
     """Stands for the HTTP archive: one file whose byte k holds ``k % 251``, and its index."""
 
-    def __init__(self, idx=IDX):
+    def __init__(self, idx=IDX, available=None):
         self.idx, self.calls = idx, []
+        self.available = None if available is None else {(pd.Timestamp(i), int(lead)) for i, lead in available}
+
+    @staticmethod
+    def _product(url):
+        m = re.search(r"hrrr\.(\d{8})/conus/hrrr\.t(\d{2})z\.wrfsfcf(\d{2})\.grib2", url)
+        if not m:
+            return None
+        day, hour, lead = m.groups()
+        return pd.Timestamp(f"{day}T{hour}"), int(lead)
 
     def __call__(self, url, byte_range=None):
         self.calls.append((url, byte_range))
-        if "20250108" in url:
+        product = self._product(url)
+        if self.available is None:
+            if "20250108" in url:
+                raise FileNotFoundError(url)
+        elif product not in self.available:
             raise FileNotFoundError(url)
         if url.endswith(".idx"):
             return self.idx.encode()
@@ -235,6 +249,42 @@ def test_missing_grib_decoder_says_what_to_install(tmp_path):
             hrrr_fetch.check_decoder()
     else:
         pytest.skip("eccodes is installed")
+
+
+def test_latest_cycle_and_wait_for_products():
+    assert hrrr_fetch.cycle_length("2025-01-08T00") == 48 and hrrr_fetch.cycle_length("2025-01-08T03") == 18
+    archive = FakeArchive(available=[("2025-01-08T00", 24), ("2025-01-08T03", 3)])
+    # 24 h cannot come from 03 UTC (18 h cycle): latest_cycle must skip it and pick 00 UTC.
+    chosen = hrrr_fetch.latest_cycle([24], now="2025-01-08T03", lookback=4, get=archive)
+    assert chosen == pd.Timestamp("2025-01-08T00")
+    with pytest.raises(FileNotFoundError, match="No cycle in the last 1 h"):
+        hrrr_fetch.latest_cycle([12], now="2025-01-08T03", lookback=1, get=FakeArchive(available=[]))
+    ticks = {"now": 0.0, "tries": 0}
+
+    def clock():
+        return ticks["now"]
+
+    def sleep(dt):
+        ticks["now"] += dt
+
+    def get_then_appear(url, byte_range=None):
+        if url.endswith(".idx"):
+            ticks["tries"] += 1
+            if ticks["tries"] < 3:
+                raise FileNotFoundError(url)
+            return b"ok"
+        raise AssertionError("wait_for_products only polls .idx files")
+
+    hrrr_fetch.wait_for_products("2025-01-08T00", [3], timeout=10, interval=2, get=get_then_appear, sleep=sleep, clock=clock)
+    assert ticks["tries"] == 3
+
+    def get_missing(url, byte_range=None):
+        raise FileNotFoundError(url)
+
+    with pytest.raises(TimeoutError, match="Timed out waiting"):
+        hrrr_fetch.wait_for_products(
+            "2025-01-08T00", [3], timeout=5, interval=2, get=get_missing, sleep=sleep, clock=clock
+        )
 
 
 def _drop_chunks(store, variable, keep):
@@ -393,3 +443,34 @@ def test_command_line_fetches_hrrr_reads_the_release_and_writes_npz_and_maps(tmp
         searchlight.main([*argv, "--out", str(out)])
     with pytest.raises(ValueError, match="either as leads or as valid times"):
         searchlight.main([*argv, "--leads", "3", "--out", str(tmp_path / "both")])
+
+
+def test_command_line_latest_and_center_box(tmp_path, monkeypatch):
+    """`--latest` resolves one cycle and `--lat`/`--lon`/`--size-km` define the square domain without GeoJSON."""
+    from vernier import searchlight
+
+    run_dir = tmp_path / "vernier-det-ops"
+    run_dir.mkdir()
+    _, cfg = make_checkpoint(run_dir, "vernier_det_operational", ramp=True)
+    release = tmp_path / "release.zarr" / "static"
+    release.mkdir(parents=True)
+    shutil.copytree(cfg.dataset.datasets.terrain.path, release / "terrain.zarr")
+    shutil.copytree(cfg.dataset.datasets.aef.path, release / "oe64.zarr")
+    fetch, decode, fetched = _fake_fetch_and_decode(cfg.dataset.datasets.hrrr.path)
+    monkeypatch.setattr(hrrr_fetch, "fetch_product", fetch)
+    monkeypatch.setattr(hrrr_fetch, "decode_grib", decode)
+    monkeypatch.setattr(hrrr_fetch, "check_decoder", lambda: None)
+    monkeypatch.setattr(hrrr_fetch, "latest_cycle", lambda leads, **_: pd.Timestamp("2020-01-01T00"))
+    monkeypatch.setenv("VERNIER_RELEASE", str(tmp_path / "release.zarr"))
+    lon, lat = Transformer.from_crs(CRS, "EPSG:4326", always_xy=True).transform(2600.0, 2600.0)
+    out = tmp_path / "forecasts" / "{init}"
+    argv = [str(run_dir), "--latest", "--leads", "3", "--lat", str(lat), "--lon", str(lon), "--size-km", "1.6"]
+    searchlight.main([*argv, "--out", str(out), "--device", "cpu", "--members", "4"])
+    final = tmp_path / "forecasts" / "20200101T00Z"
+    assert (final / "fields.zarr").is_dir() and fetched == [(INITS[0], 3)]
+    # Existing result + --skip-existing is a no-op success.
+    searchlight.main([*argv, "--out", str(out), "--device", "cpu", "--skip-existing"])
+    with pytest.raises(ValueError, match="either --region or --lat/--lon/--size-km"):
+        searchlight.main(
+            [*argv, "--region", str(_region(tmp_path, TILE, name="r.geojson")), "--out", str(tmp_path / "bad"), "--device", "cpu"]
+        )

@@ -64,6 +64,80 @@ def product_name(init, lead: int) -> str:
     return f"hrrr.{init:%Y%m%d}/conus/hrrr.t{init:%H}z.wrfsfcf{int(lead):02d}.grib2"
 
 
+def cycle_length(init) -> int:
+    """The longest lead hour a cycle can have in the archive (00/06/12/18 UTC -> 48 h, others -> 18 h)."""
+    return 48 if pd.Timestamp(init).hour in (0, 6, 12, 18) else 18
+
+
+def idx_available(init, lead: int, *, base: str = AWS_BASE, get=None) -> bool:
+    """Whether the archive currently has the product's ``.idx`` sidecar."""
+    get = get or http_get
+    url = f"{base}/{product_name(init, int(lead))}.idx"
+    try:
+        get(url)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def latest_cycle(leads, *, now=None, lookback: int = 8, base: str = AWS_BASE, get=None) -> pd.Timestamp:
+    """Newest cycle in the last ``lookback`` hours whose requested leads are available."""
+    get = get or http_get
+    want = sorted({int(lead) for lead in leads})
+    if not want or min(want) < 0:
+        raise ValueError("latest_cycle needs at least one nonnegative lead hour")
+    if int(lookback) < 0:
+        raise ValueError("lookback must be nonnegative")
+    stamp = pd.Timestamp.utcnow().floor("h") if now is None else pd.Timestamp(now).floor("h")
+    if stamp.tz is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    for back in range(int(lookback) + 1):
+        init = stamp - pd.Timedelta(hours=back)
+        if max(want) > cycle_length(init):
+            continue
+        if all(idx_available(init, lead, base=base, get=get) for lead in want):
+            return init
+    raise FileNotFoundError(
+        f"No cycle in the last {int(lookback)} h has leads {want}; newest candidate {stamp:%Y-%m-%d %H} UTC."
+    )
+
+
+def wait_for_products(
+    init,
+    leads,
+    *,
+    timeout: float,
+    interval: float,
+    base: str = AWS_BASE,
+    get=None,
+    sleep=time.sleep,
+    clock=time.monotonic,
+) -> None:
+    """Wait until all requested leads of ``init`` have ``.idx`` sidecars, or raise ``TimeoutError``."""
+    get = get or http_get
+    want = sorted({int(lead) for lead in leads})
+    if not want or min(want) < 0:
+        raise ValueError("wait_for_products needs at least one nonnegative lead hour")
+    if max(want) > cycle_length(init):
+        raise ValueError(
+            f"Cycle {pd.Timestamp(init):%Y-%m-%d %H} UTC reaches {cycle_length(init)} h; requested lead {max(want)} h."
+        )
+    timeout = float(timeout)
+    interval = float(interval)
+    if timeout < 0 or interval < 0:
+        raise ValueError("timeout and interval must be nonnegative")
+    deadline = clock() + timeout
+    while True:
+        missing = [lead for lead in want if not idx_available(init, lead, base=base, get=get)]
+        if not missing:
+            return
+        if clock() >= deadline:
+            raise TimeoutError(
+                f"Timed out waiting for {pd.Timestamp(init):%Y-%m-%d %H} UTC leads {missing} after {timeout:.0f} s."
+            )
+        sleep(interval)
+
+
 def model_variables(cfg) -> list[str]:
     """The HRRR variables a checkpoint reads: those of its ``hrrr`` and ``hrrr_cond`` dataset children."""
     from vernier.data.derived import expand_raw

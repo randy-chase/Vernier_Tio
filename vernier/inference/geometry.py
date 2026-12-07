@@ -63,6 +63,17 @@ def read_region(path, crs):
     return transform(Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform, geom)
 
 
+def region_box(lat: float, lon: float, size_km: float, crs):
+    """A square polygon centred at ``(lat, lon)`` (EPSG:4326), in projected ``crs`` metres."""
+    size_km = float(size_km)
+    if size_km <= 0:
+        raise ValueError("size_km must be positive")
+    to_xy = Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform
+    x, y = to_xy(float(lon), float(lat))
+    half = size_km * 500.0  # km -> half-width in metres
+    return shapely.box(x - half, y - half, x + half, y + half)
+
+
 @dataclass
 class Domain:
     x: np.ndarray

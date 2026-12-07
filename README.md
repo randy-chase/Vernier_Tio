@@ -191,6 +191,15 @@ python -m vernier.searchlight /models/vernier-prob-hrrr-ops /models/vernier-prob
     --init 2025-01-07T00 --valid 2025-01-07T15 --members 32 --out /scratch/forecast
 ```
 
+For an operational Vernier-Det run against the newest HRRR cycle:
+
+```bash
+python -m vernier.searchlight /models/vernier-det-ops \
+    --lat 34.09 --lon -118.60 --size-km 40 \
+    --latest --leads 1:18 --wait 5400 \
+    --out /scratch/forecasts/{init} --skip-existing
+```
+
 [docs/searchlight.md](docs/searchlight.md) describes the inputs and outputs, ensembles of two checkpoints and
 `--noise-key`, which keeps each member coherent across the lead times of a forecast.
 

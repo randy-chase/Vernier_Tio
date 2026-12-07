@@ -22,7 +22,7 @@ import pandas as pd
 import torch
 from omegaconf import OmegaConf
 
-from vernier.inference.geometry import parse_leads, read_region, time_window, utc_time
+from vernier.inference.geometry import parse_leads, read_region, region_box, time_window, utc_time
 
 DOMAIN_ID = "region"  # the domain's name in the noise key: one region per run
 NOISE_KEYS = ("init", "frame", "domain")
@@ -260,7 +260,9 @@ def run_forecast(checkpoints, paths, region, output, opt, device, *, field_sink=
     ``checkpoints``: ``[(path of a .pt file, weight), ...]``. Several checkpoints form ONE ensemble: the members
     are split in proportion to the weights and each checkpoint generates its own range of member numbers.
     ``paths``: ``{data child: store}`` for the HRRR forecast, terrain and embedding stores.
-    ``region``: a GeoJSON polygon in EPSG:4326; the model runs on its bounding square, the output keeps the polygon.
+    ``region``: a GeoJSON polygon in EPSG:4326, a projected shapely polygon in the reader's CRS, or
+    ``{"lat": .., "lon": .., "size_km": ..}`` for a centre box; the model runs on its bounding square and the
+    output keeps the polygon.
     ``opt``: the options (:func:`default_options`). ``field_sink`` is called once per product with that product's
     fields by reference (it must copy what it keeps). ``tracker`` is called with ``(label, timing)``.
     Returns the :class:`~vernier.inference.output.Output`."""
@@ -310,7 +312,14 @@ def run_forecast(checkpoints, paths, region, output, opt, device, *, field_sink=
     with ExitStack() as stack:
         reader = TileReader(predictor, skip=("aef",))  # the grids and the HRRR store's products; reads no tile
         stack.callback(reader.close)
-        polygon = read_region(Path(region).expanduser(), reader.crs)
+        if isinstance(region, dict):
+            polygon = region_box(region["lat"], region["lon"], region["size_km"], reader.crs)
+        elif isinstance(region, (str, Path)):
+            polygon = read_region(Path(region).expanduser(), reader.crs)
+        else:
+            polygon = region
+            if polygon is None or polygon.is_empty or not polygon.is_valid or polygon.geom_type not in {"Polygon", "MultiPolygon"}:
+                raise ValueError("Region must be a valid, nonempty polygon")
         fine, coarse, coarse_res = reader.grid_origins()
         patch_px = int(predictor.model.stream_infos[0].patch[-1])
         domain = searchlight_domain(

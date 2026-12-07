@@ -68,6 +68,35 @@ says the same in hours after the initialisation: a list (`6,12,18`) or an inclus
 The model runs on the smallest square that holds the region, aligned to the model's 8-pixel patches. Pixels outside
 the polygon are stored as missing.
 
+### Latest HRRR cycle (operational)
+
+For scheduled runs, resolve the newest cycle from the archive with `--latest`. Use `--wait` to poll until the
+requested leads are published, and include `{init}` in `--out` to keep one folder per cycle:
+
+```bash
+python -m vernier.searchlight /models/vernier-det-ops \
+    --data /data/vernier-training_v1.1.zarr \
+    --lat 34.09 --lon -118.60 --size-km 40 \
+    --latest --leads 1:18 --wait 5400 \
+    --hrrr-cache /scratch/hrrr_cache \
+    --out /scratch/forecasts/{init} --skip-existing
+```
+
+Without `--wait`, the command falls back to the newest cycle in the lookback window whose requested leads are already
+available. `--lookback` controls that window (default 8 h). The cycle rules match HRRR publication: 00/06/12/18 UTC
+cycles reach 48 h, the others 18 h.
+
+### Region from a center point
+
+Searchlight accepts either:
+
+- `--region <geojson>`: Polygon/MultiPolygon in EPSG:4326.
+- `--lat`, `--lon`, `--size-km`: a square centred at that point, with side length in kilometres on the HRRR Lambert
+  grid.
+
+Give one mode or the other, not both. The terrain and embedding stores still must cover the requested domain (and the
+physics halo around it).
+
 ### HRRR from the archive
 
 The command reads HRRR from the public archive (`noaa-hrrr-bdp-pds` on AWS, no account needed). For each
