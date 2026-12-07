@@ -5,6 +5,7 @@ Nothing here uses the network: the archive and the GRIB decoder are replaced by 
 import json
 import shutil
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -474,3 +475,28 @@ def test_command_line_latest_and_center_box(tmp_path, monkeypatch):
         searchlight.main(
             [*argv, "--region", str(_region(tmp_path, TILE, name="r.geojson")), "--out", str(tmp_path / "bad"), "--device", "cpu"]
         )
+
+
+def test_latest_with_wait_prefers_newest_ready_cycle(monkeypatch):
+    """With --wait, resolve_latest_init should fall back to the newest already-published cycle before waiting."""
+    from vernier import searchlight
+
+    monkeypatch.setattr(
+        searchlight,
+        "_latest_candidates",
+        lambda now=None, lookback=8: [pd.Timestamp("2026-12-07T20"), pd.Timestamp("2026-12-07T19")],
+    )
+    monkeypatch.setattr(searchlight, "_cycle_leads", lambda init, leads, valid: [1, 2, 3])
+    from vernier.inference import hrrr_fetch
+
+    monkeypatch.setattr(hrrr_fetch, "cycle_length", lambda init: 18)
+    monkeypatch.setattr(hrrr_fetch, "idx_available", lambda init, lead: pd.Timestamp(init).hour == 19)
+    waited = {"n": 0}
+
+    def fake_wait(*args, **kwargs):
+        waited["n"] += 1
+
+    monkeypatch.setattr(hrrr_fetch, "wait_for_products", fake_wait)
+    args = SimpleNamespace(hrrr=None, lookback=8, wait=5400.0, poll_interval=60.0, leads="1:18", valid=[])
+    chosen = searchlight.resolve_latest_init(args)
+    assert chosen == pd.Timestamp("2026-12-07T19") and waited["n"] == 0

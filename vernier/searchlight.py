@@ -114,25 +114,31 @@ def resolve_latest_init(args) -> pd.Timestamp:
     candidates = _latest_candidates(lookback=args.lookback)
     if not candidates:
         raise ValueError("No candidate initialisations to scan")
+    eligible: list[tuple[pd.Timestamp, list[int]]] = []
+    for init in candidates:
+        leads = _cycle_leads(init, args.leads, args.valid)
+        if leads and max(leads) <= hrrr_fetch.cycle_length(init):
+            eligible.append((init, leads))
+    if not eligible:
+        raise FileNotFoundError(f"No cycle in the last {int(args.lookback)} h can satisfy this request")
     # --wait means: take the newest cycle that could satisfy the request, then poll for publication.
     if args.wait is not None:
-        for init in candidates:
-            leads = _cycle_leads(init, args.leads, args.valid)
-            if leads and max(leads) <= hrrr_fetch.cycle_length(init):
+        # Prefer an already-available cycle; only wait when none are complete yet.
+        for init, leads in eligible:
+            if all(hrrr_fetch.idx_available(init, lead) for lead in leads):
+                return init
+        for init, leads in eligible:
                 print(f"[hrrr] waiting for latest cycle {init:%Y-%m-%d %H} UTC leads {leads}", flush=True)
                 hrrr_fetch.wait_for_products(init, leads, timeout=args.wait, interval=args.poll_interval)
                 return init
-        raise FileNotFoundError(f"No cycle in the last {int(args.lookback)} h can satisfy this request")
     if args.leads:
-        leads = _cycle_leads(candidates[0], args.leads, [])
+        leads = eligible[0][1]
         if not leads:
             raise ValueError("Invalid --leads request")
         return hrrr_fetch.latest_cycle(leads, lookback=args.lookback)
-    for init in candidates:
-        leads = _cycle_leads(init, None, args.valid)
-        if leads and max(leads) <= hrrr_fetch.cycle_length(init):
-            if all(hrrr_fetch.idx_available(init, lead) for lead in leads):
-                return init
+    for init, leads in eligible:
+        if all(hrrr_fetch.idx_available(init, lead) for lead in leads):
+            return init
     raise FileNotFoundError(f"No available cycle in the last {int(args.lookback)} h satisfies the requested valid times")
 
 
